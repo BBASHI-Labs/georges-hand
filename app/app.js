@@ -1,0 +1,404 @@
+// AmazingHand control page: moves, sliders, a 3D hand that mirrors the real one, and webcam copying.
+import { createHand } from "./hand3d.js";
+import { startCam, stopCam } from "./webcam.js";
+import { onPose, startGame, gameOn } from "./game.js";
+
+const NAMES = ["index", "middle", "ring", "thumb"];
+const LABEL = { index: "Index", middle: "Middle", ring: "Ring", thumb: "Thumb" };
+const POSES = ["open", "fist", "peace", "point", "spread", "together", "perfect", "three"];
+const $ = (id) => document.getElementById(id);
+
+let state = null;
+let limits = { max_flex: { index: 90, middle: 90, ring: 70, thumb: 24 }, min_flex: -45, max_abd: 50 };
+
+// ---------- talking to the hand ----------
+async function post(path, body) {
+  try {
+    await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+  } catch (e) { /* the status pill shows it */ }
+  poll();
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/api/state", { cache: "no-store" });
+    state = await r.json();
+    limits = state.limits;
+    render();
+  } catch (e) {
+    state = null;
+    $("dot").className = "dot";
+    $("status").textContent = poweredOff ? "Pi shut down" : "page server stopped";
+  }
+}
+setInterval(poll, 250);
+
+// ---------- buttons ----------
+let built = false;
+function buildButtons(gestures) {
+  if (built) return;
+  built = true;
+  for (const g of gestures) {
+    const b = document.createElement("button");
+    b.textContent = g.label;
+    b.dataset.id = g.id;
+    b.onclick = () => { stopCam(); post("/api/gesture", { name: g.id }); };
+    (POSES.includes(g.id) ? $("poses") : $("shows")).appendChild(b);
+  }
+}
+$("relax").onclick = () => { stopCam(); post("/api/relax"); };
+document.addEventListener("keydown", (e) => { // G: a round of rock paper scissors (also in the show view)
+  if (e.key.toLowerCase() === "g" && !document.body.classList.contains("locked") && !$("settings").open && !e.target.matches?.("input, textarea") && !e.metaKey && !e.ctrlKey) $("rpsbtn").click();
+});
+let poweredOff = false;
+$("poweroff").onclick = async () => {
+  if (!confirm("Shut down the Pi? The hand goes limp first. To start it again, unplug the Pi's power and plug it back in.")) return;
+  stopCam();
+  try {
+    const r = await fetch("/api/poweroff", { method: "POST" });
+    if (!r.ok) throw new Error((await r.json()).error || "refused");
+    poweredOff = true;
+    $("poweroff").hidden = true;
+    $("offnote").hidden = false;
+    $("offnote").textContent = "Shutting down… When the Pi's green light has stopped flickering (about 15 s), unplug the hand's 5 V supply, then the Pi.";
+  } catch (e) {
+    $("offnote").hidden = false;
+    $("offnote").textContent = "Couldn't shut down: " + e.message;
+  }
+};
+
+// ---------- sliders: bend and spread per finger ----------
+const sliders = {};
+let dragging = 0;
+for (const f of NAMES) {
+  const div = document.createElement("div");
+  div.className = "finger";
+  div.innerHTML = `<b>${LABEL[f]}</b>
+    <label class="row">Bend <input type="range" step="1" data-k="flex"><output></output></label>
+    <label class="row">Spread <input type="range" step="1" data-k="abd"><output></output></label>`;
+  $("sliders").appendChild(div);
+  const [flex, abd] = div.querySelectorAll("input");
+  sliders[f] = { flex, abd };
+  for (const el of [flex, abd]) {
+    el.addEventListener("pointerdown", () => dragging++);
+    el.addEventListener("pointerup", () => setTimeout(() => (dragging = Math.max(0, dragging - 1)), 400));
+    el.addEventListener("input", () => { el.nextElementSibling.textContent = el.value + "°"; sendSliders(); });
+  }
+}
+let sliderTimer = null;
+function sendSliders() {
+  if (sliderTimer) return;
+  sliderTimer = setTimeout(() => {
+    sliderTimer = null;
+    stopCam();
+    const fingers = {};
+    for (const f of NAMES) fingers[f] = [+sliders[f].flex.value, +sliders[f].abd.value];
+    post("/api/fingers", { fingers });
+  }, 90);
+}
+function setSliderRanges() {
+  for (const f of NAMES) {
+    Object.assign(sliders[f].flex, { min: limits.min_flex, max: limits.max_flex[f] });
+    Object.assign(sliders[f].abd, { min: -limits.max_abd, max: limits.max_abd });
+  }
+}
+
+// ---------- status, activity, sliders follow the hand ----------
+function pairs(arr) {
+  // motor pairs -> per finger {flex, abd}
+  const out = {};
+  NAMES.forEach((f, i) => {
+    const a = arr?.[2 * i], b = arr?.[2 * i + 1];
+    out[f] = a == null || b == null ? null : { flex: (a - b) / 2, abd: (a + b) / 2 };
+  });
+  return out;
+}
+
+function render() {
+  if (!state) return;
+  buildButtons(state.gestures);
+  $("poweroff").hidden = poweredOff || !state.can_poweroff;
+  setSliderRanges();
+  const dot = $("dot");
+  if (state.fake) { dot.className = "dot warn"; $("status").textContent = "no hand (try-out mode)"; }
+  else if (state.connected) { dot.className = "dot ok"; $("status").textContent = state.torque ? "hand connected · holding" : "hand connected · limp"; }
+  else { dot.className = "dot"; $("status").textContent = "hand not found: USB plugged in?"; }
+
+  const act = { limp: "Limp", sliders: "Moving with the sliders", "copying you": "Copying your hand", rps: "Playing rock paper scissors" }[state.activity]
+    || (state.gestures.find((g) => g.id === state.activity)?.label ?? state.activity);
+  $("activity").textContent = act;
+  document.querySelectorAll("#moves button[data-id]").forEach((b) => b.classList.toggle("on", b.dataset.id === state.activity));
+  showMeters();
+  $("eased").textContent = state.eased.length ? `Eased off motor ${[...new Set(state.eased)].join(", ")} (it was pushing against something)` : "";
+
+  if (!dragging) {
+    const t = pairs(state.targets);
+    for (const f of NAMES) {
+      if (!t[f]) continue;
+      for (const k of ["flex", "abd"]) {
+        const el = sliders[f][k];
+        el.value = Math.round(t[f][k]);
+        el.nextElementSibling.textContent = el.value + "°";
+      }
+    }
+  }
+}
+
+// ---------- show view (for recording the video) ----------
+const meterEls = {};
+for (const f of NAMES) {
+  const d = document.createElement("div");
+  d.innerHTML = `${LABEL[f]}<i><b></b></i>`;
+  $("meters").appendChild(d);
+  meterEls[f] = d.querySelector("b");
+}
+function showMeters() {
+  const p = pairs(state.positions?.every((v) => v != null) ? state.positions : state.targets);
+  for (const f of NAMES) {
+    if (!p[f]) continue;
+    const t = (p[f].flex + 35) / (limits.max_flex[f] + 35); // 0 open .. 1 as closed as this finger goes
+    meterEls[f].style.width = Math.round(Math.max(0, Math.min(1, t)) * 100) + "%";
+  }
+  $("showact").textContent = "· " + ({ limp: "resting", sliders: "moving", "copying you": "copying you", rps: "rock paper scissors" }[state.activity]
+    || (state.gestures.find((g) => g.id === state.activity)?.label.toLowerCase() ?? state.activity));
+}
+// Settings: the hand's name and the look (auto, light, dark), saved on the robot. ?title=… in the address still wins
+// for the show view.
+const title = new URLSearchParams(location.search).get("title");
+let shownName = null;
+function applyName(name) {
+  if (!name || name === shownName) return;
+  shownName = name;
+  $("handname").textContent = name;
+  document.title = name;
+  $("showtitle").textContent = title || name;
+}
+function applyLook(look) {
+  document.documentElement.dataset.look = look;
+  try { localStorage.setItem("look", look); } catch (e) {}
+  for (const b of $("setlook").querySelectorAll("button")) b.classList.toggle("on", b.dataset.look === look);
+}
+applyLook(document.documentElement.dataset.look || "auto");
+if (title) $("showtitle").textContent = title;
+$("setbtn").onclick = () => {
+  $("setname").value = shownName || $("handname").textContent;
+  $("settings").showModal();
+};
+let nameTimer = null;
+$("setname").oninput = () => {
+  clearTimeout(nameTimer);
+  nameTimer = setTimeout(async () => {
+    await post("/api/settings", { name: $("setname").value });
+  }, 400);
+};
+$("setlook").onclick = (e) => {
+  const look = e.target.dataset?.look;
+  if (!look) return;
+  applyLook(look);
+  post("/api/settings", { look });
+};
+$("setdone").onclick = () => $("settings").close();
+
+// finger limits (0 .. the ceiling), saved on the robot
+const START = { index: 90, middle: 90, ring: 70, thumb: 24 };
+const limEls = {};
+for (const f of ["index", "middle", "ring", "thumb"]) {
+  const row = document.createElement("label");
+  row.className = "lim";
+  row.innerHTML = `<span>${f[0].toUpperCase() + f.slice(1)}</span><input type="range" min="0" max="90" step="1"><output></output>`;
+  const input = row.querySelector("input"), out = row.querySelector("output");
+  input.oninput = () => { out.textContent = input.value + "°"; saveLimits(); };
+  limEls[f] = { input, out };
+  $("limits").appendChild(row);
+}
+let limTimer = null;
+function saveLimits() {
+  clearTimeout(limTimer);
+  limTimer = setTimeout(() => post("/api/settings", { max_flex: Object.fromEntries(Object.entries(limEls).map(([f, e]) => [f, +e.input.value])) }), 300);
+}
+function showLimits() {
+  for (const [f, e] of Object.entries(limEls)) {
+    e.input.max = limits.ceiling ?? 90;
+    e.input.value = limits.max_flex[f];
+    e.out.textContent = limits.max_flex[f] + "°";
+  }
+}
+$("limreset").onclick = () => {
+  for (const [f, e] of Object.entries(limEls)) { e.input.value = START[f]; e.out.textContent = START[f] + "°"; }
+  saveLimits();
+};
+
+// the optional PIN
+function showPin() {
+  const on = !!state?.pin;
+  $("pinstate").textContent = on ? "A PIN is on: only browsers that entered it can move the hand or see the robot’s camera."
+    : "No PIN: anyone on this network can move the hand.";
+  $("pinset").textContent = on ? "Change PIN" : "Set PIN";
+  $("pinoff").hidden = !on;
+}
+async function setPin(pin) {
+  const r = await fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pin }) });
+  const j = await r.json().catch(() => ({}));
+  $("pinmsg").textContent = r.ok ? (pin ? "PIN saved. This browser stays unlocked." : "PIN removed.") : (j.error || "Couldn’t save the PIN.");
+  if (r.ok) $("pinnew").value = "";
+  await poll();
+  showPin();
+}
+$("pinset").onclick = () => {
+  const pin = $("pinnew").value.trim();
+  if (!/^[0-9]{4,8}$/.test(pin)) { $("pinmsg").textContent = "The PIN must be 4 to 8 digits."; return; }
+  setPin(pin);
+};
+$("pinoff").onclick = () => { if (confirm("Remove the PIN? Anyone on this network will be able to move the hand.")) setPin(""); };
+$("setbtn").addEventListener("click", () => { showLimits(); showPin(); $("pinmsg").textContent = ""; });
+
+// the lock screen, when the hand has a PIN and this browser hasn't entered it
+$("lockform").onsubmit = async (e) => {
+  e.preventDefault();
+  $("lockmsg").textContent = "Checking…";
+  const r = await fetch("/api/unlock", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pin: $("lockpin").value }) });
+  const j = await r.json().catch(() => ({}));
+  $("lockmsg").textContent = r.ok ? "" : (j.error || "Wrong PIN");
+  $("lockpin").value = "";
+  poll();
+};
+let wentFull = false;
+function setShow(on) {
+  document.body.classList.toggle("show", on);
+  const el = document.documentElement;
+  if (on) {
+    const req = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (req && !(document.fullscreenElement || document.webkitFullscreenElement)) {
+      try { const r = req.call(el); wentFull = true; r?.catch?.(() => (wentFull = false)); } catch (e) { wentFull = false; }
+    }
+    quietSoon();
+  } else if (wentFull && (document.fullscreenElement || document.webkitFullscreenElement)) {
+    (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+    wentFull = false;
+  }
+  setTimeout(resize, 60);
+}
+const leftFull = () => {
+  if (wentFull && !(document.fullscreenElement || document.webkitFullscreenElement)) { wentFull = false; setShow(false); }
+};
+document.addEventListener("fullscreenchange", leftFull);
+document.addEventListener("webkitfullscreenchange", leftFull);
+let quietTimer = null;
+function quietSoon() { // the key hint fades after a few seconds, so it isn't in the recording
+  document.body.classList.remove("quiet");
+  clearTimeout(quietTimer);
+  quietTimer = setTimeout(() => document.body.classList.add("quiet"), 3500);
+}
+const flipLayout = () => { document.body.classList.toggle("layout-b"); setTimeout(resize, 60); quietSoon(); };
+$("showbtn").onclick = () => setShow(true);
+$("filmcard").onclick = () => setShow(true);
+$("filmcard").onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setShow(true); } };
+$("showhint").onclick = flipLayout;
+document.addEventListener("keydown", (e) => {
+  if (document.body.classList.contains("locked") || $("settings").open || e.target.matches?.("input, textarea") || e.metaKey || e.ctrlKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  const on = document.body.classList.contains("show");
+  if (k === "s") setShow(!on);
+  else if (k === "escape" && on) setShow(false);
+  else if (k === "l" && on) flipLayout();
+  else if (k === "c" && on) $("camtoggle").click();
+  else return;
+  e.preventDefault();
+});
+document.addEventListener("mousemove", () => document.body.classList.contains("show") && quietSoon());
+
+// ---------- 3D hand ----------
+const view = createHand($("view"), { limits: () => limits });
+const resize = view.resize;
+function follow3d() {
+  if (state) {
+    const shown = pairs(state.positions?.every((v) => v != null) ? state.positions : state.targets);
+    for (const f of NAMES) if (shown[f]) view.setTarget(f, shown[f].flex, shown[f].abd);
+  }
+  requestAnimationFrame(follow3d);
+}
+follow3d();
+poll();
+
+// ---------- webcam ----------
+// one pose in flight at a time; while it is on its way, newer poses replace each other and only the last is sent
+let inFlight = false, queued = null;
+async function sendFollow(fingers) {
+  if (inFlight) { queued = fingers; return; }
+  inFlight = true;
+  try {
+    await fetch("/api/follow", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ fingers }) });
+  } catch (e) { /* the status pill shows it */ }
+  inFlight = false;
+  if (queued) { const q = queued; queued = null; sendFollow(q); }
+}
+$("rpsbtn").onclick = async () => {
+  if (!camOn) { await $("camtoggle").onclick(); if (!camOn) return; }
+  startGame();
+};
+let camOn = false;
+let camSrc = null; // "pi" or "local"; chosen once we know whether the Pi has a camera
+const localOk = !!navigator.mediaDevices?.getUserMedia && window.isSecureContext;
+function showSrc() {
+  const hasPi = !!state?.camera;
+  $("flipwrap").hidden = !hasPi;
+  $("lightwrap").hidden = !hasPi;
+  if (state) {
+    const wasLocked = document.body.classList.contains("locked");
+    document.body.classList.toggle("locked", !!state.locked);
+    if (state.locked && !wasLocked) { stopCam(); if ($("settings").open) $("settings").close(); setShow(false); $("lockpin").focus(); }
+    $("lockname").textContent = state.name || "George’s Hand";
+    applyName(state.name);
+    if (state.look && state.look !== document.documentElement.dataset.look && !$("settings").open) applyLook(state.look);
+  }
+  if (state && document.activeElement !== $("camlight")) { $("camlight").value = state.cam_light || 0; lightLabel(); }
+  if (state && document.activeElement !== $("camflip")) $("camflip").checked = !!state.cam_flip;
+  if (!camSrc && state) camSrc = hasPi ? "pi" : "local";
+  document.querySelectorAll("#camsrc button").forEach((b) => {
+    b.classList.toggle("on", b.dataset.src === camSrc);
+    b.setAttribute("aria-checked", b.dataset.src === camSrc);
+    b.disabled = camOn || (b.dataset.src === "pi" ? !hasPi : !localOk);
+    b.title = b.disabled && !camOn ? (b.dataset.src === "pi" ? "No camera on the robot" : "This computer's webcam works only on localhost or https") : "";
+  });
+}
+$("camflip").onchange = () => {
+  if (state) state.cam_flip = $("camflip").checked;
+  post("/api/settings", { cam_flip: $("camflip").checked });
+};
+// low-light boost for the robot's camera, 0 = the camera's own; set on the camera itself, so it's kept for everyone
+function lightLabel() { const v = +$("camlight").value; $("lightval").textContent = v ? `+${v}%` : "Normal"; }
+let lightTimer = null;
+$("camlight").oninput = () => {
+  lightLabel();
+  if (state) state.cam_light = +$("camlight").value;
+  clearTimeout(lightTimer);
+  lightTimer = setTimeout(() => post("/api/settings", { cam_light: +$("camlight").value }), 250);
+};
+document.querySelectorAll("#camsrc button").forEach((b) => (b.onclick = () => { camSrc = b.dataset.src; showSrc(); }));
+setInterval(showSrc, 500);
+
+$("camtoggle").onclick = async () => {
+  if (camOn) { stopCam(); return; }
+  $("camtoggle").textContent = "Starting…";
+  try {
+    await startCam({
+      source: camSrc || "local",
+      video: $("video"), picture: $("picture"), overlay: $("overlay"),
+      send: sendFollow,
+      onStop: () => { camOn = false; $("camview").classList.remove("on"); $("camtoggle").textContent = "Start copying"; $("camtoggle").classList.add("primary"); showSrc(); },
+      onNote: (t) => ($("camnote").textContent = t),
+      limits: () => limits,
+      flip: () => !!state?.cam_flip,
+      onPose,
+      hold: gameOn,
+    });
+    camOn = true;
+    $("camview").classList.add("on");
+    $("camtoggle").textContent = "Stop copying";
+    $("camtoggle").classList.remove("primary");
+    showSrc();
+  } catch (e) {
+    $("camtoggle").textContent = "Start copying";
+    $("camnote").textContent = "The camera didn't start: " + (e.message || e);
+  }
+};

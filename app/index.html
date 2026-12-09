@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>George’s Hand</title>
+<script>try { document.documentElement.dataset.look = localStorage.getItem("look") || "auto"; } catch (e) {}</script>
+<meta name="description" content="George’s Hand (an AmazingHand): gestures, finger sliders, and copying your hand from the webcam.">
+<meta name="color-scheme" content="light dark">
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+<style>
+  :root {
+    --bg: #f4f2ee; --panel: #ffffff; --ink: #1d1d1f; --muted: #6e6e73; --line: #e3e0da;
+    --accent: #e8553d; --accent-ink: #fff; --ok: #2f9e5b; --warn: #c9851c; --off: #9a9a9f;
+    --btn: #f1efea; --btn-hover: #e8e5de;
+  }
+  /* dark: when the device is dark (look: auto), or chosen in Settings (look: dark) */
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-look=light]) {
+      --bg: #141416; --panel: #1e1e21; --ink: #f2f2f4; --muted: #a0a0a8; --line: #2e2e33;
+      --btn: #2a2a2e; --btn-hover: #34343a;
+    }
+  }
+  :root[data-look=dark] {
+      --bg: #141416; --panel: #1e1e21; --ink: #f2f2f4; --muted: #a0a0a8; --line: #2e2e33;
+      --btn: #2a2a2e; --btn-hover: #34343a;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg); color: var(--ink);
+    font: 15px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 12px 20px; border-bottom: 1px solid var(--line);
+  }
+  .namewrap { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  h1 { font-size: 17px; margin: 0; font-weight: 650; letter-spacing: -0.01em; }
+  h1 span { color: var(--muted); font-weight: 500; }
+  h1 #handname { color: inherit; font-weight: inherit; }
+  .pill { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--muted); white-space: nowrap; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--off); }
+  .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); }
+
+  main {
+    display: grid; gap: 16px; padding: 16px 20px 24px;
+    grid-template-columns: 250px minmax(0, 1fr) 280px;
+    grid-template-areas: "moves stage fingers" "moves stage cam";
+    height: calc(100% - 59px);
+  }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px; min-height: 0; }
+  .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 10px; font-weight: 600; }
+  #moves { grid-area: moves; overflow: auto; }
+  #stage { grid-area: stage; position: relative; padding: 0; overflow: hidden; min-height: 320px; }
+  #fingers { grid-area: fingers; overflow: auto; }
+  #cam { grid-area: cam; }
+
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  button {
+    font: inherit; color: var(--ink); background: var(--btn); border: 0; border-radius: 10px;
+    padding: 10px 8px; cursor: pointer; transition: background .15s, transform .05s;
+  }
+  button:hover { background: var(--btn-hover); }
+  button:active { transform: scale(.97); }
+  button.on { background: var(--accent); color: var(--accent-ink); }
+  button.wide { width: 100%; margin-top: 10px; }
+  button.primary { background: var(--accent); color: var(--accent-ink); }
+  .flip { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); margin: 0 0 10px; cursor: pointer; }
+  .flip input { accent-color: var(--accent); width: 16px; height: 16px; }
+  .flip input[type=range] { flex: 1; width: auto; height: auto; min-width: 0; }
+  #lightval { min-width: 52px; text-align: right; font-variant-numeric: tabular-nums; }
+  #game { position: absolute; left: 0; right: 0; top: 7%; text-align: center; pointer-events: none; z-index: 2; }
+  #gbig { font-size: clamp(30px, 6vw, 84px); font-weight: 750; letter-spacing: -.02em; line-height: 1.05;
+    text-shadow: 0 2px 18px color-mix(in srgb, var(--bg) 70%, transparent); }
+  #gbig.pop { animation: pop .35s ease-out; }
+  @keyframes pop { from { transform: scale(1.35); opacity: .3; } to { transform: scale(1); opacity: 1; } }
+  #gsmall { font-size: clamp(13px, 1.4vw, 20px); color: var(--muted); margin-top: 6px; }
+  body.show #game { top: 4%; }
+  body.show #gbig { color: #fff; text-shadow: 0 2px 24px rgba(0,0,0,.6); }
+  body.show #gsmall { color: #b8b8c0; }
+  .quietbtn { background: transparent; border: 1px solid var(--line); color: var(--muted); }
+  .quietbtn:hover { color: var(--ink); }
+  .sub { font-size: 12px; color: var(--muted); margin: 14px 0 8px; }
+
+  #view { width: 100%; height: 100%; display: block; }
+  #activity {
+    position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%);
+    background: color-mix(in srgb, var(--panel) 85%, transparent); border: 1px solid var(--line);
+    padding: 6px 14px; border-radius: 999px; font-size: 13px; color: var(--muted); white-space: nowrap;
+  }
+  #eased {
+    position: absolute; left: 14px; top: 14px; max-width: 70%; font-size: 12px; color: var(--warn);
+  }
+
+  .finger { padding: 8px 0 10px; border-bottom: 1px solid var(--line); }
+  .finger:last-of-type { border-bottom: 0; }
+  .finger b { font-weight: 600; font-size: 14px; }
+  .row { display: grid; grid-template-columns: 52px 1fr 36px; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+  .row output { text-align: right; font-variant-numeric: tabular-nums; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+
+  #camview { position: relative; width: 100%; aspect-ratio: 4 / 3; background: #000; border-radius: 10px; overflow: hidden; display: none; }
+  #camview.on { display: block; }
+  .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px; background: var(--btn); border-radius: 12px; margin-bottom: 10px; }
+  .seg button { padding: 7px 6px; font-size: 13px; background: transparent; border-radius: 8px; }
+  .seg button.on { background: var(--panel); color: var(--ink); box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+  .seg button:disabled { opacity: .45; cursor: default; }
+  #video, #picture, #overlay { position: absolute; inset: 0; width: 100%; height: 100%; transform: scaleX(-1); object-fit: cover; }
+  #camnote { font-size: 12px; color: var(--muted); margin: 8px 0 0; }
+
+  .head-r { display: flex; align-items: center; gap: 10px; }
+  .head-l { display: flex; align-items: center; gap: 14px; }
+  .by { display: flex; align-items: center; gap: 7px; padding-left: 14px; border-left: 1px solid var(--line); color: var(--muted);
+    font-size: 12px; text-decoration: none; }
+  .by img { height: 13px; width: auto; }
+  .by .on-dark { display: none; }
+  @media (prefers-color-scheme: dark) { :root:not([data-look=light]) .by .on-light { display: none; } :root:not([data-look=light]) .by .on-dark { display: block; } }
+  :root[data-look=dark] .by .on-light { display: none; } :root[data-look=dark] .by .on-dark { display: block; }
+  .support { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 999px; font-size: 13px; font-weight: 600;
+    color: #b86e00; border: 1px solid #f0c27a; background: #fff6e6; text-decoration: none; }
+  .support:hover { background: #ffecc8; }
+  @media (prefers-color-scheme: dark) { :root:not([data-look=light]) .support { color: #FFB547; border-color: #6b4a14; background: #2a2012; } }
+  :root[data-look=dark] .support { color: #FFB547; border-color: #6b4a14; background: #2a2012; }
+  #setbtn { width: 32px; height: 32px; padding: 0; border-radius: 50%; font-size: 16px; line-height: 1; }
+  #settings { border: 1px solid var(--line); border-radius: 16px; padding: 18px 18px 16px; width: min(360px, calc(100vw - 32px));
+    background: var(--panel); color: var(--ink); box-shadow: 0 18px 50px rgba(0,0,0,.25); }
+  #settings::backdrop { background: rgba(0,0,0,.35); }
+  #settings h2 { margin: 0 0 14px; }
+  #settings label.f { display: block; font-size: 13px; color: var(--muted); margin: 0 0 6px; }
+  #setname { width: 100%; font: inherit; font-size: 15px; padding: 9px 11px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--bg); color: var(--ink); margin-bottom: 4px; }
+  #settings .hint { font-size: 12px; color: var(--muted); margin: 0 0 16px; }
+  #settings .seg { grid-template-columns: 1fr 1fr 1fr; }
+  #settings .done { width: 100%; margin-top: 6px; }
+  #settings { max-height: calc(100vh - 32px); overflow: auto; }
+  #settings h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 20px 0 8px; padding-top: 16px; border-top: 1px solid var(--line); }
+  .lim { display: grid; grid-template-columns: 64px 1fr 44px; gap: 8px; align-items: center; font-size: 14px; margin: 4px 0; }
+  .lim output { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
+  .rowbtn { display: flex; gap: 8px; flex-wrap: wrap; }
+  .rowbtn button { padding: 7px 12px; font-size: 13px; }
+  .pinin { width: 9em; font: inherit; font-size: 15px; letter-spacing: .2em; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--bg); color: var(--ink); }
+  #pinmsg { font-size: 12px; color: var(--muted); min-height: 1.4em; margin: 6px 0 0; }
+  #lock { position: fixed; inset: 0; z-index: 50; display: none; place-items: center; background: color-mix(in srgb, var(--bg) 90%, transparent);
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+  body.locked #lock { display: grid; }
+  body.locked #setbtn { display: none; }
+  #lock form { text-align: center; padding: 20px; }
+  #lock h2 { font-size: 20px; text-transform: none; letter-spacing: 0; color: var(--ink); margin: 0 0 6px; }
+  #lock p { color: var(--muted); margin: 0 0 16px; font-size: 14px; }
+  #lock .pinin { width: 10em; text-align: center; }
+  #lock button { margin-left: 6px; }
+  #lockmsg { min-height: 1.4em; margin-top: 10px !important; }
+  @media (max-width: 700px) { .by span { display: none; } }
+  #showbrand { display: none; }
+  /* Film mode: the full-screen view for recording (S) */
+  .film { display: inline-flex; align-items: center; gap: 9px; padding: 8px 16px 8px 13px; border-radius: 999px; font-size: 14px;
+    font-weight: 650; background: var(--ink); color: var(--bg); border: 0; cursor: pointer; }
+  .film:hover { background: var(--ink); opacity: .88; }
+  .film svg { width: 18px; height: 18px; flex: none; }
+  .film kbd, .filmcard kbd { font: 600 11px ui-monospace, Menlo, monospace; padding: 1px 6px; border-radius: 6px;
+    background: color-mix(in srgb, var(--bg) 22%, transparent); }
+  .vr { width: 1px; height: 22px; background: var(--line); }
+  #setbtn { background: var(--btn); }
+  .filmcard { margin: 14px 0 0; border-radius: 12px; background: #141416; color: #f2f2f4; display: grid; grid-template-columns: 92px minmax(0,1fr);
+    gap: 0 10px; padding: 8px; align-items: center; cursor: pointer; border: 1px solid #2e2e33; transition: transform .15s; }
+  .filmcard:hover { transform: translateY(-1px); border-color: #4a4a52; }
+  .filmcard:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .filmcard .shot { position: relative; aspect-ratio: 16/10; border-radius: 7px; overflow: hidden; }
+  .filmcard .shot img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .filmcard .rec { position: absolute; left: 4px; top: 4px; font: 700 8px ui-monospace, Menlo, monospace; letter-spacing: .08em; background: rgba(0,0,0,.6);
+    padding: 2px 5px; border-radius: 99px; display: flex; gap: 4px; align-items: center; }
+  .filmcard .rec i { width: 5px; height: 5px; border-radius: 50%; background: #e8553d; }
+  .filmcard .txt { font-size: 11.5px; color: #a0a0a8; line-height: 1.35; }
+  .filmcard .txt b { display: flex; justify-content: space-between; align-items: center; color: #f2f2f4; font-size: 13.5px; margin-bottom: 2px; }
+  .filmcard kbd { background: #2e2e33; color: #ddd; }
+  @media (max-width: 700px) {
+    header { flex-wrap: wrap; row-gap: 12px; }
+    .head-l { width: 100%; justify-content: space-between; }
+    .head-r { width: 100%; }
+    .head-r .vr { flex: 1; background: none; }
+    h1 > span:not(#handname) { display: none; }
+    .pill #status { max-width: 9em; overflow: hidden; text-overflow: ellipsis; }
+  }
+  #showbar, #showhint, #meters, #camidle, #camtag { display: none; }
+
+  /* ---------- show view: full screen, for recording the video (S; L flips A/B; Esc back) ---------- */
+  body.show { overflow: hidden; }
+  body.show header { display: none; }
+  body.show main {
+    position: fixed; inset: 0; height: 100vh; display: block; padding: 0; color: #f2f2f4;
+    background: radial-gradient(120% 90% at 70% 40%, #2a2b31 0%, #121216 70%);
+  }
+  body.show #moves, body.show #fingers, body.show #activity, body.show #eased,
+  body.show #cam h2, body.show #camsrc, body.show #flipwrap, body.show #lightwrap, body.show #camtoggle, body.show #camnote { display: none; }
+  body.show .card { background: transparent; border: 0; padding: 0; border-radius: 0; }
+  body.show #cam, body.show #stage { position: absolute; min-height: 0; }
+  body.show #camview { display: block; border-radius: 1.4vw; height: 100%; aspect-ratio: auto; }
+  body.show #camidle { display: flex; align-items: center; justify-content: center; gap: .45vw; position: absolute; inset: 0; color: #8a8a92; font-size: 1.3vw; }
+  body.show #camview.on #camidle { display: none; }
+  body.show #camtag { display: block; position: absolute; left: 1vw; bottom: .9vw; font-size: 1.05vw; background: rgba(0,0,0,.55);
+    padding: .3vw .8vw; border-radius: 99px; color: #ddd; z-index: 2; }
+  body.show #showbar { display: flex; align-items: center; gap: .8vw; position: absolute; left: 2.2vw; top: 2.4vh;
+    font-size: 1.6vw; font-weight: 600; z-index: 3; }
+  body.show #showbar #showact { color: #a0a0a8; font-weight: 500; }
+  body.show .live { width: 1vw; height: 1vw; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 .5vw rgba(232,85,61,.25); }
+  body.show #showbrand { display: block; position: absolute; right: 2.2vw; top: 2.6vh; z-index: 3; height: 1.35vw; width: auto; opacity: .55; }
+  body.show #showhint { display: block; position: absolute; right: 2.2vw; top: 7vh; z-index: 3; background: none; padding: 0;
+    font-size: 1.05vw; color: #8a8a92; transition: opacity .6s; }
+  body.show.quiet #showhint { opacity: 0; }
+  #showhint kbd, #camidle kbd { font: inherit; border: 1px solid #44444c; border-radius: .4vw; padding: 0 .45vw; }
+  body.show #meters { display: grid; position: absolute; grid-template-columns: repeat(4, 1fr); gap: 1.6vw; font-size: 1.1vw; color: #a0a0a8; z-index: 2; }
+  #meters i { display: block; height: .55vw; border-radius: 99px; background: #33343a; margin-top: .5vw; overflow: hidden; }
+  #meters i b { display: block; height: 100%; width: 0; background: var(--accent); border-radius: inherit; transition: width .15s linear; }
+
+  /* A: camera left, hand right */
+  body.show:not(.layout-b) #cam { left: 2.2vw; top: 9vh; width: 46vw; height: min(34.5vw, 76vh); }
+  body.show:not(.layout-b) #stage { right: 1.5vw; top: 6vh; width: 48vw; bottom: 13vh; }
+  body.show:not(.layout-b) #meters { left: 52vw; right: 4vw; bottom: 5vh; }
+  /* B: big hand, camera in the corner */
+  body.show.layout-b #stage { left: 16vw; right: 16vw; top: 5vh; bottom: 3vh; }
+  body.show.layout-b #cam { right: 2.2vw; bottom: 3vh; width: 26vw; height: 19.5vw; }
+  body.show.layout-b #camview { border: .25vw solid rgba(255,255,255,.18); }
+  body.show.layout-b #meters { left: 2.2vw; bottom: 5vh; width: 22vw; grid-template-columns: 1fr; gap: 1vw; }
+
+  @media (max-width: 900px) {
+    main {
+      grid-template-columns: 1fr; height: auto;
+      grid-template-areas: "stage" "moves" "cam" "fingers";
+    }
+    #stage { height: 55vh; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="head-l">
+    <div class="namewrap"><h1><span id="handname">George’s Hand</span> <span>· AmazingHand</span></h1>
+      <span class="pill"><span class="dot" id="dot"></span><span id="status">connecting…</span></span></div>
+    <a class="by" href="https://hand.meetfred.ai" target="_blank" rel="noopener" title="George’s Hand is made by BBASHI Labs"><span>by</span><img class="on-light" src="bbashi-dark.svg" alt="BBASHI"><img class="on-dark" src="bbashi-light.svg" alt="BBASHI"><span>Labs</span></a>
+  </div>
+  <div class="head-r">
+    <button id="showbtn" class="film" title="Film mode: full screen and dark, for recording (S)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="14" height="12" rx="2"/><path d="m16 10 6-3v10l-6-3z"/></svg>Film mode <kbd>S</kbd></button>
+    <button id="setbtn" title="Settings: name, look, finger limits, PIN" aria-label="Settings">⚙</button>
+    <span class="vr"></span>
+    <a class="support" href="https://hand.meetfred.ai/#support" target="_blank" rel="noopener" title="George’s Hand is free. Help BBASHI Labs build the next one">♥ Support</a>
+  </div>
+</header>
+<dialog id="settings">
+  <h2>Settings</h2>
+  <label class="f" for="setname">Your hand’s name</label>
+  <input id="setname" maxlength="40" autocomplete="off" spellcheck="false" placeholder="George’s Hand">
+  <p class="hint">Shown at the top, in the browser tab and in Film mode. Saved on the robot, for everyone who opens this page.</p>
+  <label class="f">Look</label>
+  <div class="seg" id="setlook"><button data-look="auto">Auto</button><button data-look="light">Light</button><button data-look="dark">Dark</button></div>
+  <p class="hint">Auto follows this device. Film mode stays dark, for filming.</p>
+  <h3>Finger limits</h3>
+  <p class="hint">How far each finger may close, in degrees. Every hand is a little different: raise a limit a few degrees at a
+    time, and lower it if that finger presses against another. A finger that gets stuck stops pushing after a second.</p>
+  <div id="limits"></div>
+  <div class="rowbtn" style="margin:10px 0 0"><button id="limreset">Back to the start values</button></div>
+  <h3>PIN</h3>
+  <p class="hint" id="pinstate">No PIN: anyone on this network can move the hand.</p>
+  <div class="rowbtn"><input class="pinin" id="pinnew" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="new-password" placeholder="4–8 digits">
+    <button id="pinset">Set PIN</button><button id="pinoff" hidden>Remove PIN</button></div>
+  <p id="pinmsg"></p>
+  <button class="done primary" id="setdone">Done</button>
+</dialog>
+<div id="lock"><form id="lockform">
+  <h2 id="lockname">George’s Hand</h2>
+  <p>This hand has a PIN. Enter it to use the hand from this browser.</p>
+  <input class="pinin" id="lockpin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="current-password" placeholder="PIN" aria-label="PIN">
+  <button class="primary" type="submit">Unlock</button>
+  <p id="lockmsg" role="status"></p>
+</form></div>
+<main>
+  <img id="showbrand" src="bbashi-light.svg" alt="" aria-hidden="true">
+  <div id="showbar" aria-hidden="true"><span class="live"></span><b id="showtitle">George’s Hand</b><span id="showact">· ready</span></div>
+  <button id="showhint" title="Switch layout (L)"><kbd>L</kbd> layout · <kbd>C</kbd> copy · <kbd>Esc</kbd> back</button>
+  <div id="meters" aria-hidden="true"></div>
+  <section class="card" id="moves">
+    <h2>Moves</h2>
+    <div class="grid" id="poses"></div>
+    <div class="sub">Little shows</div>
+    <div class="grid" id="shows"></div>
+    <div class="sub">Games</div>
+    <button class="wide primary" id="rpsbtn" title="Or, while he copies you: open and close your hand three times, or pump your fist three times">Rock paper scissors</button>
+    <button class="wide" id="relax">Relax (all limp)</button>
+    <div class="filmcard" id="filmcard" role="button" tabindex="0" title="Start Film mode (S)">
+      <div class="shot"><img src="film-mode.jpg" alt=""><span class="rec"><i></i>REC</span></div>
+      <div class="txt"><b>Film mode <kbd>S</kbd></b><span>Full screen and dark: camera, 3D hand and finger meters, made for recording.</span></div>
+    </div>
+    <button class="wide quietbtn" id="poweroff" hidden>Shut down the Pi</button>
+    <p id="offnote" class="sub" hidden></p>
+  </section>
+
+  <section class="card" id="stage">
+    <canvas id="view"></canvas>
+    <div id="eased"></div>
+    <div id="activity">–</div>
+    <div id="game" hidden><div id="gbig"></div><div id="gsmall"></div></div>
+  </section>
+
+  <section class="card" id="fingers">
+    <h2>Fingers</h2>
+    <div id="sliders"></div>
+  </section>
+
+  <section class="card" id="cam">
+    <h2>Copy my hand</h2>
+    <div class="seg" id="camsrc" role="radiogroup" aria-label="Which camera">
+      <button data-src="pi" role="radio">Robot's camera</button>
+      <button data-src="local" role="radio">This computer</button>
+    </div>
+    <label class="flip" id="flipwrap"><input type="checkbox" id="camflip"> Robot's camera is upside down</label>
+    <label class="flip" id="lightwrap" title="Low light: a brighter picture from the robot's camera">Brightness <input type="range" id="camlight" min="0" max="100" step="5" value="0"> <span id="lightval">Normal</span></label>
+    <div id="camview"><video id="video" playsinline muted></video><canvas id="picture"></canvas><canvas id="overlay"></canvas><div id="camidle">Press <kbd>C</kbd> to start copying</div><div id="camtag">Robot's camera</div></div>
+    <button class="wide primary" id="camtoggle">Start copying</button>
+    <p id="camnote">Hold one hand up to the camera, palm towards it. The robot copies your index, middle and ring finger and your thumb.</p>
+  </section>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>
