@@ -15,6 +15,11 @@ More at **https://hand.meetfred.ai**.
 - **Moves and little shows**: open, fist, peace, point, spread, fingers together, perfect, three; wave, count to
   three, no no no, scissors. A bend and a spread slider for every finger.
 - **A 3D twin** of the hand that shows where the real fingers are.
+- **Gentle grip**: the hand reads how hard every motor pushes, how warm it is and its supply voltage. A finger that
+  pushes too hard eases off and keeps holding, softer; a motor that gets warm rests until it has cooled; held for
+  two minutes with nobody using it, the hand relaxes. Choose **Gentle**, **Normal** or **Firm**. The 3D twin shows it
+  as a soft glow, only where it happens: amber at a fingertip that squeezes, warm on the palm over a warm motor, cool
+  blue while a finger rests. Hover or tap a finger for its numbers; ⚙ Settings keeps a record for every motor.
 - **Copy my hand**: [MediaPipe](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker) finds your hand
   in a webcam and the robot copies your index, middle and ring finger and your thumb, live. Use your computer’s
   webcam, or a USB webcam on the Pi (the robot’s own eyes: we put one in George’s helmet).
@@ -75,6 +80,8 @@ This moves real motors. Please read this before you plug it in.
   Your hand may allow a little more or need a little less: change them in ⚙ Settings, a few degrees at a time, and
   lower a limit if that finger presses against another. A motor that stays more than 10° off its target for over a
   second is told to stay put, so it stops pushing.
+- **Gentle grip helps, it does not promise**: its levels (at the top of `server.py`: `GRIP`, `WARM`, `HOT`) are our
+  first settings from one hand. Start on Gentle with something soft, and watch your motors' temperatures.
 - If anything sounds wrong (buzzing, clicking, a motor getting hot): press **Relax (all limp)** or unplug the 5 V supply.
 - You use it at your own risk: the software comes with no warranty (see the [licence](LICENSE)).
 

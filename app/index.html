@@ -98,6 +98,28 @@
     position: absolute; left: 14px; top: 14px; max-width: 70%; font-size: 12px; color: var(--warn);
   }
 
+  /* gentle grip: the colour key, the finger's numbers on tap, the grip choice, the motors' record */
+  #gkey { position: absolute; left: 14px; top: 14px; display: flex; flex-wrap: wrap; gap: 4px 12px; max-width: calc(100% - 28px);
+    font-size: 12px; color: var(--muted); background: color-mix(in srgb, var(--panel) 85%, transparent);
+    border: 1px solid var(--line); padding: 5px 12px; border-radius: 14px; }
+  #gkey span { display: inline-flex; align-items: center; gap: 6px; }
+  #gkey i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  #gkey .k-sq { background: #ff9a1f; } #gkey .k-warm { background: radial-gradient(#f0281a, #ffa62b); }
+  #gkey .k-rest { background: #5f9ff5; } #gkey .k-power { background: #ffc400; }
+  #gkey:not(.power) .k-power-wrap { display: none; }
+  #tip { position: absolute; pointer-events: none; z-index: 3; font-size: 13px; line-height: 1.35; white-space: nowrap;
+    background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 10px; padding: 7px 11px;
+    box-shadow: 0 6px 20px rgba(0,0,0,.15); }
+  #tip b { font-weight: 650; } #tip small { color: var(--muted); font-size: 12px; }
+  body.show #gkey { background: rgba(30,30,33,.7); border-color: #2e2e33; color: #b8b8c0; }
+  body.show #tip { display: none; }
+  .griprow { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); margin: 0 0 4px; }
+  .griprow .seg { flex: 1; grid-template-columns: repeat(3, 1fr); margin: 0; }
+  #health { font-size: 13px; }
+  #health .hrow { display: grid; grid-template-columns: 64px 1fr; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+  #health .hrow:last-child { border-bottom: 0; }
+  #health .hrow span { color: var(--muted); }
+  #health .warn { color: var(--warn); }
   .finger { padding: 8px 0 10px; border-bottom: 1px solid var(--line); }
   .finger:last-of-type { border-bottom: 0; }
   .finger b { font-weight: 600; font-size: 14px; }
@@ -265,6 +287,10 @@
     time, and lower it if that finger presses against another. A finger that gets stuck stops pushing after a second.</p>
   <div id="limits"></div>
   <div class="rowbtn" style="margin:10px 0 0"><button id="limreset">Back to the start values</button></div>
+  <h3>Motors</h3>
+  <p class="hint">Each finger’s two motors, as remembered since they were first watched: how long they have worked, how warm
+    they usually run, and the hottest they got. One that runs much warmer than the others may be wearing out.</p>
+  <div id="health"></div>
   <h3>PIN</h3>
   <p class="hint" id="pinstate">No PIN: anyone on this network can move the hand.</p>
   <div class="rowbtn"><input class="pinin" id="pinnew" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="new-password" placeholder="4–8 digits">
@@ -291,6 +317,7 @@
     <div class="grid" id="shows"></div>
     <div class="sub">Games</div>
     <button class="wide primary" id="rpsbtn" title="Or, while he copies you: open and close your hand three times, or pump your fist three times">Rock paper scissors</button>
+    <button class="wide" id="rpssound" title="Beeps for the count-in, and the result said out loud">🔊 Game sound: on</button>
     <button class="wide" id="relax">Relax (all limp)</button>
     <div class="filmcard" id="filmcard" role="button" tabindex="0" title="Start Film mode (S)">
       <div class="shot"><img src="film-mode.jpg" alt=""><span class="rec"><i></i>REC</span></div>
@@ -302,13 +329,18 @@
 
   <section class="card" id="stage">
     <canvas id="view"></canvas>
-    <div id="eased"></div>
+    <div id="gkey" hidden><span><i class="k-sq"></i>squeezing</span><span><i class="k-warm"></i>warm motor</span><span><i class="k-rest"></i>resting</span><span class="k-power-wrap"><i class="k-power"></i>power low</span></div>
+    <div id="tip" hidden></div>
     <div id="activity">–</div>
     <div id="game" hidden><div id="gbig"></div><div id="gsmall"></div></div>
   </section>
 
   <section class="card" id="fingers">
     <h2>Fingers</h2>
+    <div class="griprow" title="How hard the fingers may squeeze: they ease off by themselves above this">
+      <span>Grip</span>
+      <div class="seg" id="grip" role="radiogroup" aria-label="Grip"><button data-grip="gentle" role="radio">Gentle</button><button data-grip="normal" role="radio">Normal</button><button data-grip="firm" role="radio">Firm</button></div>
+    </div>
     <div id="sliders"></div>
   </section>
 

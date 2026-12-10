@@ -1,7 +1,7 @@
 // AmazingHand control page: moves, sliders, a 3D hand that mirrors the real one, and webcam copying.
 import { createHand } from "./hand3d.js";
 import { startCam, stopCam } from "./webcam.js";
-import { onPose, startGame, gameOn } from "./game.js";
+import { onPose, startGame, gameOn, soundIsOn, setSound } from "./game.js";
 
 const NAMES = ["index", "middle", "ring", "thumb"];
 const LABEL = { index: "Index", middle: "Middle", ring: "Ring", thumb: "Thumb" };
@@ -124,15 +124,15 @@ function render() {
   else if (state.connected) { dot.className = "dot ok"; $("status").textContent = state.torque ? "hand connected · holding" : "hand connected · limp"; }
   else { dot.className = "dot"; $("status").textContent = "hand not found: USB plugged in?"; }
 
-  const act = { limp: "Limp", sliders: "Moving with the sliders", "copying you": "Copying your hand", rps: "Playing rock paper scissors" }[state.activity]
+  const act = { limp: "Limp", sliders: "Moving with the sliders", "copying you": "Copying your hand", rps: "Playing rock paper scissors",
+    "idle rest": "Resting: it was holding on with nobody using it", "too hot": "Let go: a motor got too hot" }[state.activity]
     || (state.gestures.find((g) => g.id === state.activity)?.label ?? state.activity);
-  $("activity").textContent = act;
+  $("activity").textContent = [act, ...gripLook()].join(" · ");
   document.querySelectorAll("#moves button[data-id]").forEach((b) => b.classList.toggle("on", b.dataset.id === state.activity));
   showMeters();
-  $("eased").textContent = state.eased.length ? `Eased off motor ${[...new Set(state.eased)].join(", ")} (it was pushing against something)` : "";
 
   if (!dragging) {
-    const t = pairs(state.targets);
+    const t = pairs(state.wanted || state.targets); // what was asked for, not where it eased off to
     for (const f of NAMES) {
       if (!t[f]) continue;
       for (const k of ["flex", "abd"]) {
@@ -142,6 +142,101 @@ function render() {
       }
     }
   }
+}
+
+// ---------- gentle grip: effort, heat, rest, power ----------
+// The 3D hand shows it as soft glows, only where it happens: amber at a fingertip that squeezes, warm in the palm
+// over a warm motor, cool blue there and at the knuckle of a finger resting to cool down. Returns words for the line
+// under the hand.
+const lower = (f) => LABEL[f].toLowerCase();
+function fingerNums(f) {
+  const i = NAMES.indexOf(f), two = (a) => [a?.[2 * i], a?.[2 * i + 1]].filter((v) => v != null);
+  const load = two(state.load), temp = two(state.temp);
+  return { load: load.length ? Math.max(...load) : null, temp: temp.length ? Math.max(...temp) : null };
+}
+function gripLook() {
+  const words = [];
+  if (!state?.grip || !state.load) return words;
+  const g = state.grip;
+  const want = pairs(state.wanted), pos = pairs(state.positions?.every((v) => v != null) ? state.positions : state.targets);
+  let shown = false, holding = false;
+  const eased = [], resting = [];
+  for (const f of NAMES) {
+    const n = fingerNums(f);
+    const rest = state.resting.includes(f) ? 1 : 0;
+    const effort = state.torque && !rest && n.load != null ? Math.min(1.2, n.load / g.limit) : 0;
+    const heat = n.temp == null ? 0 : Math.max(0, Math.min(1, (n.temp - 35) / (g.hot - 35)));
+    view.setLook(f, { effort, heat, rest });
+    const stopped = state.torque && !rest && want[f] && pos[f] && want[f].flex - pos[f].flex > 8;
+    shown ||= effort > 0.9 || heat > 0.35 || rest;
+    holding ||= stopped;
+    if (rest) resting.push(lower(f));
+    else if ((state.eased_ago?.[f] ?? 99) < 4) eased.push(lower(f));
+  }
+  const volts = (state.volt || []).filter((v) => v != null).sort((a, b) => a - b);
+  const volt = volts.length ? volts[volts.length >> 1] : null;
+  const powerLow = volt != null && volt < g.low_volt;
+  view.setPower(powerLow);
+  $("gkey").hidden = !(shown || powerLow);
+  $("gkey").classList.toggle("power", powerLow);
+  if (holding) words.push("holding something");
+  if (eased.length) words.push(`${eased.join(" and ")} eased off`);
+  if (resting.length) words.push(`${resting.join(" and ")} cooling down`);
+  if (powerLow) words.push(`power low (${volt.toFixed(1)} V)`);
+  document.querySelectorAll("#grip button").forEach((b) => {
+    b.classList.toggle("on", b.dataset.grip === g.strength);
+    b.setAttribute("aria-checked", b.dataset.grip === g.strength);
+  });
+  if ($("settings").open) showHealth();
+  return words;
+}
+document.querySelectorAll("#grip button").forEach((b) => (b.onclick = () => post("/api/settings", { grip: b.dataset.grip })));
+
+// tap or hover a finger on the 3D hand: its numbers
+let tipTimer = null;
+function showTip(e) {
+  const f = state?.load && view.pick(e.clientX, e.clientY);
+  if (!f) { $("tip").hidden = true; return; }
+  const n = fingerNums(f);
+  const note = state.resting.includes(f) ? "resting to cool down" : (state.eased_ago?.[f] ?? 99) < 4 ? "just eased off" : "";
+  $("tip").innerHTML = `<b>${LABEL[f]}</b> · grip ${n.load == null ? "–" : Math.round(n.load) + "%"} · ${n.temp == null ? "–" : Math.round(n.temp) + " °C"}`
+    + (note ? `<br><small>${note}</small>` : "");
+  const r = $("stage").getBoundingClientRect();
+  $("tip").style.left = Math.min(e.clientX - r.left + 14, r.width - 220) + "px";
+  $("tip").style.top = (e.clientY - r.top + 14) + "px";
+  $("tip").hidden = false;
+}
+$("view").addEventListener("pointermove", (e) => e.pointerType === "mouse" && showTip(e));
+$("view").addEventListener("pointerleave", () => ($("tip").hidden = true));
+$("view").addEventListener("pointerdown", (e) => {
+  if (e.pointerType === "mouse") return;
+  showTip(e);
+  clearTimeout(tipTimer);
+  tipTimer = setTimeout(() => ($("tip").hidden = true), 2500);
+});
+
+// Settings → Motors: each finger's record
+function showHealth() {
+  const h = state?.health;
+  if (!h) return;
+  const time = (hours) => (hours < 1 ? `${Math.round(hours * 60)} min` : `${hours.toFixed(1)} h`);
+  $("health").innerHTML = NAMES.map((f, i) => {
+    const m = [h[2 * i + 1], h[2 * i + 2]];
+    const hours = Math.max(m[0].hours, m[1].hours);
+    if (!hours && !m[0].hottest) return `<div class="hrow"><b>${LABEL[f]}</b><span>not watched yet</span></div>`;
+    const usual = m.map((x) => x.usual).filter((v) => v != null);
+    const bits = [`worked ${time(hours)}`];
+    if (usual.length) bits.push(`usually ${Math.max(...usual)} °C`);
+    bits.push(`hottest ${Math.round(Math.max(m[0].hottest, m[1].hottest))} °C`);
+    const eased = Math.max(m[0].eased, m[1].eased), rested = Math.max(m[0].rested, m[1].rested); // per finger, not per motor
+    if (eased) bits.push(`eased off ${eased}×`);
+    if (rested) bits.push(`rested ${rested}×`);
+    const warm = m.map((x, k) => (x.runs_warm ? `motor ${2 * i + 1 + k}` : null)).filter(Boolean);
+    const bad = [0, 1].filter((k) => state.temp_bad?.[2 * i + k]).map((k) => `motor ${2 * i + 1 + k}`);
+    const notes = [warm.length && `${warm.join(" and ")} runs warmer than the others`,
+      bad.length && `${bad.join(" and ")}: temperature reading not working (the other motor watches the heat)`].filter(Boolean);
+    return `<div class="hrow"><b>${LABEL[f]}</b><span>${bits.join(" · ")}${notes.map((n) => `<br><span class="warn">${n}</span>`).join("")}</span></div>`;
+  }).join("");
 }
 
 // ---------- show view (for recording the video) ----------
@@ -332,6 +427,9 @@ async function sendFollow(fingers) {
   inFlight = false;
   if (queued) { const q = queued; queued = null; sendFollow(q); }
 }
+const showSound = () => ($("rpssound").textContent = soundIsOn() ? "🔊 Game sound: on" : "🔇 Game sound: off");
+showSound();
+$("rpssound").onclick = () => { setSound(!soundIsOn()); showSound(); };
 $("rpsbtn").onclick = async () => {
   if (!camOn) { await $("camtoggle").onclick(); if (!camOn) return; }
   startGame();

@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 settings.json
 calibration.json
+health.json

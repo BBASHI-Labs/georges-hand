@@ -8,8 +8,16 @@ With "fake" there is no hand: the page still works and the 3D hand shows what wo
 Safety: every pose goes through clamp() (this hand's closing limits, measured 2026-11-26), and a motor
 that stays more than 10° from where it was sent for over a second is told to stay where it is, so it
 stops pushing against a finger or the palm.
+
+Gentle grip (2026-12-10): every motor also reports how hard it pushes (load), its supply voltage and its
+temperature. A finger that pushes harder than the chosen grip (Gentle / Normal / Firm) backs off a little;
+a finger whose motor gets hot goes limp until it has cooled; a hand left holding something for a while
+relaxes by itself. health.json keeps each motor's record (hottest, hours worked, how warm it usually runs).
+With "fake", FAKE_OBJECT=1 puts a pretend ball in the hand (fingers stop on it, push, warm up) for trying this;
+FAKE_HOT_FINGER=thumb makes one finger overheat, FAKE_VOLT=4.3 a sagging supply, HAND_IDLE_REST=20 a quicker idle rest.
 """
 import glob
+import os
 import hashlib
 import hmac
 import secrets
@@ -89,6 +97,72 @@ LABELS = {
 }
 
 
+# Gentle grip levels: first guesses (SCS0009: load 0..100 % of its force, rated to ~70 °C, run here on 5 V);
+# to be set in a test with George.
+GRIP = {"gentle": 25, "normal": 45, "firm": 70}  # % load a finger may push with before it backs off
+WARM, HOT, COOL = 50, 60, 46  # °C: from WARM it shows amber and grips softer; at HOT it rests (limp) until under COOL
+LET_GO = 65  # °C: the whole hand lets go
+BAD_TEMP = 90  # °C and up can't be real (the motor is rated to ~70 °C): a broken reading, ignored (George's motor 5
+# reads a steady 100 °C at room temperature, 2026-12-10); the finger's other motor still watches the heat
+LOW_VOLT = 4.5  # V: under this the hand's supply is sagging (5 V supply)
+IDLE_REST = int(os.environ.get("HAND_IDLE_REST", 120))  # s: holding something this long, nobody using it -> it relaxes
+FAKE_OBJECT = os.environ.get("FAKE_OBJECT") == "1"
+FAKE_STOP = {"index": 35, "middle": 35, "ring": 35, "thumb": 8}  # where the pretend ball stops each finger (flex)
+HEALTH_FILE = Path(__file__).with_name("health.json")
+
+
+class Health:
+    """Each motor's record, kept across restarts: hottest, seconds worked (holding), seconds warm, temperature
+    while working (to see one that runs warmer than the others), times it backed off and times it rested."""
+
+    KEYS = ("hottest", "work_s", "warm_s", "temp_s", "eased", "rested")
+
+    def __init__(self):
+        try:
+            data = json.loads(HEALTH_FILE.read_text())
+        except Exception:
+            data = {}
+        self.m = {sid: {k: data.get(str(sid), {}).get(k, 0) for k in self.KEYS} for sid in range(1, 9)}
+        for r in self.m.values():
+            if r["hottest"] >= BAD_TEMP:  # a broken reading got in before it was caught
+                r["hottest"] = 0
+        self.saved = time.time()
+
+    def tick(self, sid, temp, dt, working):
+        r = self.m[sid]
+        if temp is not None:
+            r["hottest"] = max(r["hottest"], temp)
+        if working and temp is not None:
+            r["work_s"] += dt
+            r["temp_s"] += temp * dt
+            if temp >= WARM:
+                r["warm_s"] += dt
+
+    def count(self, sid, key):
+        self.m[sid][key] += 1
+
+    def save(self, force=False):
+        if force or time.time() - self.saved > 60:
+            self.saved = time.time()
+            try:
+                HEALTH_FILE.write_text(json.dumps({str(k): {kk: round(vv, 1) for kk, vv in v.items()} for k, v in self.m.items()}))
+            except Exception:
+                pass
+
+    def summary(self):
+        """Per motor: hottest, hours worked, usual temperature while working, and whether it runs warm."""
+        avg = {sid: (r["temp_s"] / r["work_s"] if r["work_s"] > 0 else None) for sid, r in self.m.items()}
+        known = sorted(v for sid, v in avg.items() if v is not None and self.m[sid]["work_s"] >= 600)
+        mid = known[len(known) // 2] if known else None
+        out = {}
+        for sid, r in self.m.items():
+            a = avg[sid]
+            out[sid] = {"hottest": r["hottest"], "hours": round(r["work_s"] / 3600, 2), "warm_min": round(r["warm_s"] / 60),
+                        "usual": round(a) if a is not None else None, "eased": int(r["eased"]), "rested": int(r["rested"]),
+                        "runs_warm": bool(mid is not None and a is not None and r["work_s"] >= 600 and a >= mid + 5)}
+        return out
+
+
 def clamp(finger, a, b):
     """Motor pair -> safe motor pair, via bend (flex) and sideways (abd)."""
     flex, abd = (a - b) / 2, (a + b) / 2
@@ -104,8 +178,18 @@ class Hand:
         self.port = None
         self.lock = threading.Lock()
         self.offsets = load_offsets()
-        self.targets = {f: list(OPEN) for f in NAMES}
+        self.targets = {f: list(OPEN) for f in NAMES}  # where each motor is told to be now
+        self.wanted = {f: list(OPEN) for f in NAMES}  # where it was asked to go (before backing off)
         self.positions = [None] * 8
+        self.load = [None] * 8  # % of the motor's force
+        self.volt = [None] * 8
+        self.temp = [None] * 8
+        self.temp_bad = [False] * 8  # the motor's temperature reading is broken (see BAD_TEMP)
+        self.squeeze = [0] * 8
+        self.resting = set()  # fingers limp to cool down
+        self.eased_at = {}  # finger -> when it last backed off
+        self.last_cmd = time.time()
+        self.health = Health()
         self.torque = False
         self.eased = []  # motors that were told to stop pushing, newest last
         self.activity = "limp"
@@ -173,10 +257,14 @@ class Hand:
                 closing = (new["thumb"][0] - new["thumb"][1]) > (self.targets["thumb"][0] - self.targets["thumb"][1])
                 order = order + ["thumb"] if closing else ["thumb"] + order
             goals = {}
+            self.last_cmd = time.time()
             for f in order:
                 if f not in new:
                     continue
                 self.targets[f] = list(new[f])
+                self.wanted[f] = list(new[f])
+                if f in self.resting:  # cooling down: it goes there once it is cool again
+                    continue
                 a, b = FINGERS[f]
                 goals[a], goals[b] = new[f]
             if "thumb" in new and len(new) > 1:  # keep the thumb's order: two packets
@@ -199,7 +287,9 @@ class Hand:
                 for sid in range(1, 9):
                     self._io(lambda sid=sid: write(self.port, sid, 40, bytes([0])))
             self.torque = False
+            self.resting.clear()
             self.activity = "limp"
+        self.health.save(force=True)
 
     def gesture(self, name, speed=900, activity=None):
         self.seq_token += 1
@@ -236,33 +326,108 @@ class Hand:
 
     # -- watching --
     def monitor(self):
+        last = time.time()
         while True:
             time.sleep(0.5 if self.activity == "copying you" else 0.3)
+            now = time.time()
+            dt, last = now - last, now
+            idle_relax = too_hot = False
             with self.lock:
                 self.open_port()
                 if self.fake:
-                    self.positions = [v for f in NAMES for v in self.targets[f]] if self.torque else self.positions
-                    if self.positions[0] is None:
-                        self.positions = [v for f in NAMES for v in self.targets[f]]
-                    continue
-                if not self.port:
+                    self._fake_read(dt)
+                elif self.port:
+                    for i in range(8):  # position, speed, load, voltage, temperature (56..63) in one read
+                        p = self._io(lambda i=i: ask(self.port, i + 1, 0x02, bytes([56, 8])))
+                        if p and len(p) >= 8:
+                            self.positions[i] = round(((p[0] << 8 | p[1]) - 511) * 300 / 1024 - self.offsets.get(i + 1, 0), 1)
+                            self.load[i] = ((p[4] << 8 | p[5]) & 0x3FF) / 10
+                            self.volt[i] = p[6] / 10
+                            self.temp[i] = p[7] if p[7] < BAD_TEMP else None
+                            self.temp_bad[i] = p[7] >= BAD_TEMP
+                        else:
+                            self.positions[i] = self.load[i] = self.volt[i] = self.temp[i] = None
+                else:
                     continue
                 for i in range(8):
-                    p = self._io(lambda i=i: ask(self.port, i + 1, 0x02, bytes([56, 2])))
-                    self.positions[i] = round(((p[0] << 8 | p[1]) - 511) * 300 / 1024 - self.offsets.get(i + 1, 0), 1) if p else None
+                    self.health.tick(i + 1, self.temp[i], dt, self.torque and NAMES[i // 2] not in self.resting)
+                self.health.save()
                 if not self.torque:
                     continue
-                for i in range(8):
-                    f, k = NAMES[i // 2], i % 2
-                    pos, tgt = self.positions[i], self.targets[f][k]
-                    if pos is None:
-                        continue
-                    self.slow[i] = self.slow[i] + 1 if abs(pos - tgt) > 10 else 0
-                    if self.slow[i] >= 4:  # ~1.2 s stuck: stay here instead of pushing
-                        self.targets[f][k] = pos
-                        self._goal(i + 1, pos, 300)
-                        self.slow[i] = 0
-                        self.eased = (self.eased + [i + 1])[-8:]
+                self._watch_fingers()
+                busy = any((l or 0) > 20 for l in self.load) or any((t or 0) >= WARM for t in self.temp)
+                idle_relax = busy and now - self.last_cmd > IDLE_REST and self.activity != "copying you"
+                too_hot = any((t or 0) >= LET_GO for t in self.temp)
+            if too_hot:
+                self.relax()
+                self.activity = "too hot"
+            elif idle_relax:
+                self.relax()
+                self.activity = "idle rest"
+
+    def _watch_fingers(self):
+        """Under the lock, torque on: back off when stuck or squeezing too hard, rest when hot, wake when cool."""
+        limit = GRIP.get(SETTINGS.get("grip"), GRIP["normal"])
+        for f in NAMES:
+            ids = FINGERS[f]
+            temps = [self.temp[s - 1] for s in ids if self.temp[s - 1] is not None]
+            hot = max(temps) if temps else None
+            if f in self.resting:
+                if hot is not None and hot <= COOL:
+                    self.resting.discard(f)
+                    self.targets[f] = list(self.wanted[f])
+                    a, b = ids
+                    self._goals({a: self.targets[f][0], b: self.targets[f][1]}, 300)
+                continue
+            if hot is not None and hot >= HOT:
+                self.resting.add(f)
+                for sid in ids:
+                    self._io(lambda sid=sid: write(self.port, sid, 40, bytes([0]))) if self.port else None
+                    self.health.count(sid, "rested")
+                continue
+            lim = limit * (0.75 if hot is not None and hot >= WARM else 1)
+            for k, sid in enumerate(ids):
+                i = sid - 1
+                pos, tgt = self.positions[i], self.targets[f][k]
+                if pos is None:
+                    continue
+                # without a load reading (an older motor): stuck >10° for ~1.2 s means it is pushing on something
+                self.slow[i] = self.slow[i] + 1 if self.load[i] is None and abs(pos - tgt) > 10 else 0
+                self.squeeze[i] = self.squeeze[i] + 1 if (self.load[i] or 0) > lim and abs(pos - tgt) > 1 else 0
+                if self.slow[i] >= 4 or self.squeeze[i] >= 2:
+                    # squeezing (~0.6 s over the grip): halve how far it is told to go past where it touches, so it
+                    # keeps holding, softer; repeated until it is under the grip. Stuck: stay where it is.
+                    new = pos + (tgt - pos) / 2 if self.squeeze[i] >= 2 and abs(tgt - pos) > 2 else pos
+                    self.targets[f][k] = round(new, 1)
+                    self._goal(sid, new, 300)
+                    self.slow[i] = self.squeeze[i] = 0
+                    self.eased = (self.eased + [sid])[-8:]
+                    self.eased_at[f] = time.time()
+                    self.health.count(sid, "eased")
+
+    def _fake_read(self, dt):
+        """No hand: positions follow the targets; with FAKE_OBJECT a pretend ball stops the fingers, which then push
+        against it and warm up (fast, so it can be watched), and cool down again when they let go."""
+        for i in range(8):
+            f, k = NAMES[i // 2], i % 2
+            tgt = self.targets[f][k]
+            if f in self.resting or not self.torque:
+                pos, push = (self.positions[i] if self.positions[i] is not None else tgt), 0
+            elif FAKE_OBJECT:
+                a, b = self.targets[f]
+                flex = (a - b) / 2
+                stop = FAKE_STOP[f]
+                over = max(0, flex - stop)
+                pos = tgt - (over if k == 0 else -over)
+                push = min(100, 8 + over * 2.2)
+            else:
+                pos, push = tgt, 6 if self.torque else 0
+            self.positions[i] = round(pos, 1)
+            self.load[i] = round(push, 1)
+            t = self.temp[i] if self.temp[i] is not None else 30
+            goal = 30 + push * 0.4 + (40 if f == os.environ.get("FAKE_HOT_FINGER") and push else 0)
+            self.temp[i] = round(t + (goal - t) * min(1, dt * (0.12 if goal > t else 0.06)), 1)
+            self.volt[i] = float(os.environ.get("FAKE_VOLT", "5.0"))
 
     def state(self):
         return {
@@ -273,6 +438,16 @@ class Hand:
             "targets": [v for f in NAMES for v in self.targets[f]],
             "positions": self.positions,
             "eased": self.eased,
+            "wanted": [v for f in NAMES for v in self.wanted[f]],
+            "load": self.load,
+            "temp": self.temp,
+            "temp_bad": self.temp_bad,
+            "volt": self.volt,
+            "resting": sorted(self.resting),
+            "eased_ago": {f: round(time.time() - t, 1) for f, t in self.eased_at.items()},
+            "grip": {"strength": SETTINGS.get("grip", "normal"), "limit": GRIP.get(SETTINGS.get("grip"), GRIP["normal"]),
+                     "warm": WARM, "hot": HOT, "low_volt": LOW_VOLT},
+            "health": self.health.summary(),
             "can_poweroff": CAN_POWEROFF and not self.fake,
             "limits": {"max_flex": MAX_FLEX, "min_flex": MIN_FLEX, "max_abd": MAX_ABD, "ceiling": FLEX_CEILING},
             "gestures": [{"id": k, "label": v} for k, v in LABELS.items()],
@@ -296,7 +471,9 @@ SETTINGS_FILE = HERE / "settings.json"
 
 # name: what the page calls the hand (header, tab, show view); look: auto (follows the device), light or dark
 # max_flex: this hand's own limits (see MAX_FLEX); pin: a salted hash, or "" for no PIN (anyone on the network may use it)
-DEFAULTS = {"cam_flip": False, "cam_light": 0, "name": "George’s Hand", "look": "auto", "max_flex": dict(MAX_FLEX), "pin": ""}
+# grip: how hard a finger may push (gentle | normal | firm, see GRIP)
+DEFAULTS = {"cam_flip": False, "cam_light": 0, "name": "George’s Hand", "look": "auto", "max_flex": dict(MAX_FLEX), "pin": "",
+            "grip": "normal"}
 
 
 def load_settings():
@@ -535,6 +712,8 @@ class Handler(SimpleHTTPRequestHandler):
                 SETTINGS["name"] = " ".join(str(data["name"]).split())[:40] or DEFAULTS["name"]
             if data.get("look") in ("auto", "light", "dark"):
                 SETTINGS["look"] = data["look"]
+            if data.get("grip") in GRIP:
+                SETTINGS["grip"] = data["grip"]
             if isinstance(data.get("max_flex"), dict):
                 for f, v in data["max_flex"].items():
                     if f in MAX_FLEX:

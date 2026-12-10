@@ -74,7 +74,7 @@ export function classify(w) {
   const open = (f) => t[f] < 0.35, shut = (f) => t[f] > 0.55;
   if (shut("index") && shut("middle") && shut("ring")) return "rock";
   if (open("index") && open("middle") && open("ring") && !shut("pinky")) return "paper";
-  if (open("index") && open("middle") && shut("ring")) return "scissors";
+  if (open("index") && open("middle") && t.ring > 0.45) return "scissors"; // ring not clearly open: small hands rarely fold it all the way
   return null;
 }
 

@@ -1,11 +1,59 @@
 // Rock paper scissors with George. Start, while he copies you: open and close your hand three times, or pump your
 // fist (arm up and down, fist closed) three times; whichever is seen first (or the button / G). He counts "Rock… Paper… Scissors…" pumping his fist, and at "Shoot!" picks his throw at
 // random (so he can't see yours first); the page reads your throw from the camera right after.
+// A count-in a child can follow: "Get ready", then 3 (Rock) · 2 (Paper) · 1 (Scissors) · Shoot!, each with a beep,
+// and the result with a little tune and spoken out loud (sound can be switched off; remembered in this browser).
+// The website uses the same game: configure() swaps the robot for its 3D hand.
 const $ = (id) => document.getElementById(id);
 const THROWS = { rock: { pose: "fist", icon: "✊", name: "Rock" }, paper: { pose: "open", icon: "✋", name: "Paper" },
   scissors: { pose: "peace", icon: "✌️", name: "Scissors" } };
-const BEAT = 650; // ms between "Rock", "Paper", "Scissors", "Shoot"
-const READ_FROM = 200, READ_TO = 1100; // after "Shoot": when your throw is read
+const BEAT = 800; // ms between "Get ready", 3, 2, 1, "Shoot"
+const READ_FROM = 200, READ_TO = 1300; // after "Shoot": when your throw is read
+
+const opts = { gesture: robotGesture };
+export function configure(o) { Object.assign(opts, o); }
+
+// ---- sound: little beeps made in the browser (no files), the result spoken ----
+let ac = null;
+let soundOn = localStorage.getItem("rps-sound") !== "off";
+export const soundIsOn = () => soundOn;
+export function setSound(v) { soundOn = v; localStorage.setItem("rps-sound", v ? "on" : "off"); if (v) unlockSound(); }
+export function unlockSound() { // browsers only allow sound after a click or key press
+  try {
+    ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+    if (ac.state === "suspended") ac.resume();
+  } catch (e) { /* no sound then */ }
+}
+addEventListener("pointerdown", unlockSound);
+addEventListener("keydown", unlockSound);
+function tone(freq, dur, when = 0, type = "square", vol = 0.1) {
+  if (!soundOn || !ac) return;
+  const t = ac.currentTime + when, o = ac.createOscillator(), g = ac.createGain();
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(vol, t + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g).connect(ac.destination);
+  o.start(t); o.stop(t + dur + 0.02);
+}
+const SOUND = {
+  ready: () => { tone(523, 0.09); tone(784, 0.12, 0.1); },
+  tick: () => tone(660, 0.13, 0, "square", 0.09),
+  shoot: () => { tone(1046, 0.3, 0, "square", 0.11); tone(1318, 0.3, 0, "triangle", 0.06); },
+  you: () => [523, 659, 784, 1046].forEach((f, i) => tone(f, i === 3 ? 0.35 : 0.14, i * 0.11, "triangle", 0.14)),
+  george: () => [392, 330, 262].forEach((f, i) => tone(f, i === 2 ? 0.4 : 0.2, i * 0.18, "sawtooth", 0.06)),
+  draw: () => { tone(440, 0.14, 0, "triangle", 0.12); tone(440, 0.14, 0.2, "triangle", 0.12); },
+  missed: () => tone(220, 0.3, 0, "triangle", 0.1),
+};
+function speak(text) {
+  if (!soundOn || !window.speechSynthesis) return;
+  try {
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = "en-GB"; u.rate = 1.05; u.pitch = 1.1;
+    speechSynthesis.speak(u);
+  } catch (e) { /* fine without */ }
+}
 
 let on = false;
 let cooldownUntil = 0;
@@ -63,7 +111,7 @@ export function onPose(cls, now, lm) {
   }
 }
 
-function gesture(name, speed) {
+function robotGesture(name, speed) {
   fetch("/api/gesture", { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name, speed, activity: "rps" }) }).catch(() => {});
 }
@@ -86,19 +134,25 @@ export function startGame() {
   timers.forEach(clearTimeout);
   timers = [];
   if (performance.now() - score.last > 180000) { score.you = 0; score.george = 0; } // a new game after 3 idle minutes
+  const gesture = (name, speed) => opts.gesture(name, speed);
+  say("Get ready…", scoreLine());
+  SOUND.ready();
   ["Rock…", "Paper…", "Scissors…"].forEach((word, i) => {
-    at(i * BEAT, () => { say(word, scoreLine()); gesture("fist", 2000); });
-    at(i * BEAT + BEAT / 2, () => gesture("open", 2000));
+    at((i + 1) * BEAT, () => { say(String(3 - i), word); SOUND.tick(); gesture("fist", 2000); });
+    at((i + 1) * BEAT + BEAT / 2, () => gesture("open", 2000));
   });
-  const shoot = 3 * BEAT;
+  const shoot = 4 * BEAT;
   let mine;
   at(shoot, () => {
     mine = Object.keys(THROWS)[Math.floor(Math.random() * 3)];
     gesture(THROWS[mine].pose, 2500);
-    say("Shoot!", scoreLine());
+    say("Shoot!", "Show me your hand!");
+    SOUND.shoot();
   });
   at(shoot + READ_FROM, () => (reading = []));
-  at(shoot + READ_TO, () => {
+  const late = { left: 8 }; // nothing seen yet (a slow camera, a late hand): keep looking, up to 1.6 s more
+  const result = () => {
+    if (reading && !reading.length && late.left-- > 0) return at(200, result);
     const seen = reading || [];
     reading = null;
     const counts = {};
@@ -108,6 +162,8 @@ export function startGame() {
     if (!yours) {
       big = `${THROWS[mine].icon} …?`;
       small = "I didn't see your throw. Open and close your hand 3 times to try again";
+      SOUND.missed();
+      speak("I didn't see your hand. Try again!");
     } else {
       const beats = { rock: "scissors", paper: "rock", scissors: "paper" };
       const r = yours === mine ? "draw" : beats[yours] === mine ? "you" : "george";
@@ -116,14 +172,19 @@ export function startGame() {
       score.last = performance.now();
       big = `${THROWS[yours].icon} vs ${THROWS[mine].icon}  ${r === "you" ? "You win!" : r === "george" ? "George wins!" : "Draw!"}`;
       small = `${THROWS[yours].name} vs ${THROWS[mine].name} · ${scoreLine()}`;
+      SOUND[r]();
+      const how = yours === mine ? "" : r === "you" ? ` ${THROWS[yours].name} beats ${THROWS[mine].name}.` : ` ${THROWS[mine].name} beats ${THROWS[yours].name}.`;
+      at(r === "you" ? 600 : 500, () => speak(`${r === "you" ? "You win!" : r === "george" ? "George wins!" : "Draw!"}${how}`));
     }
     say(big, small);
-  });
-  at(shoot + READ_TO + 2800, () => {
+    at(2800, done);
+    at(7000, () => { if (!on) $("game").hidden = true; });
+  };
+  at(shoot + READ_TO, result);
+  const done = () => {
     on = false; // back to copying you
     cooldownUntil = performance.now() + 1500;
     resetPump();
     $("gsmall").textContent = `${scoreLine()} · open and close 3 times (or pump your fist) for another round`;
-  });
-  at(shoot + READ_TO + 7000, () => { if (!on) $("game").hidden = true; });
+  };
 }
