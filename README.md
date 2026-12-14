@@ -101,3 +101,9 @@ the pose angles follow their demo. This app is an independent project by BBASHI 
 Robotics. Hand tracking by Google’s MediaPipe, 3D by three.js.
 
 Free to use and change: [MIT licence](LICENSE).
+
+## Support
+
+George’s Hand is free. If it made you smile, help build the next one:
+
+- [Buy George a coffee](https://ko-fi.com/bbashilabs) (no GitHub account needed)
